@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sea Battle: Past Simple</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0d5c75;color:#083344;font:18px/1.4 "Trebuchet MS",sans-serif;text-align:center;padding:10px}
+h1{color:#ffe08a;margin:4px 0;font-size:28px}
+.card{background:#fdf6e3;border-radius:14px;padding:14px;max-width:460px;margin:10px auto}
+button,input{font:inherit;padding:10px 16px;border-radius:10px;border:2px solid #083344;background:#fff;color:inherit;margin:4px}
+button{cursor:pointer;font-weight:bold}
+#status{font-size:21px;font-weight:bold;min-height:56px}
+#boards{display:flex;flex-wrap:wrap;justify-content:center;gap:18px;color:#fff}
+.sea{display:grid;grid-template-columns:repeat(8,1fr);gap:0;background:#7fd0de;border-radius:8px;overflow:hidden;width:min(94vw,400px)}
+.sea button{aspect-ratio:1;margin:0;padding:0;border:1px solid #ffffff70;border-radius:0;background:#7fd0de;font-size:20px;position:relative;min-width:0;touch-action:manipulation}
+.sea svg{position:absolute;inset:-1px;width:calc(100% + 2px);height:calc(100% + 2px)}.sea span{position:relative}
+.setup>#boards>div:first-child{display:none}.setup #mine{width:min(94vw,400px)}
+#mine{width:min(70vw,280px)}
+.sea button:disabled{color:#083344}.sea .hit{background:#f97316}.sea .miss{background:#e0f2fe}
+#quiz{position:fixed;inset:0;background:#000a;display:flex;align-items:center;padding:10px}
+#quiz .card{width:100%}#quiz button{display:block;width:100%}
+#quiz button.ok{background:#86efac}#quiz button.no{background:#fca5a5}
+[hidden]{display:none!important}
+</style></head><body>
+<h1>🚢 Sea Battle: Past Simple</h1>
+<div id="lobby" class="card">
+<p>Hai bạn nhập <b>cùng mã phòng</b>, mỗi bạn chọn <b>một đội khác nhau</b>.</p>
+<input id="room" placeholder="Mã phòng, ví dụ: lop4a1" maxlength="20"><br>
+<button data-t="1">🔴 Đội Đỏ</button><button data-t="2">🔵 Đội Xanh</button>
+</div>
+<div id="game" hidden>
+<div class="card"><div id="status">Đang kết nối...</div>
+<button id="turn">↔️ Đang đặt ngang</button><button id="shuffle">🔀 Xếp giúp em</button><button id="clear">🗑️ Xóa hết</button><button id="ready">✅ Sẵn sàng</button><button id="again">🔁 Ván mới</button></div>
+<div id="boards"><div><p>🎯 Biển của bạn địch</p><div id="enemy" class="sea"></div></div>
+<div><p>⚓ Thuyền của em</p><div id="mine" class="sea"></div></div></div>
+</div>
+<div id="quiz" hidden><div class="card"><h2 id="q"></h2><div id="opts"></div></div></div>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+// Mỗi câu: [câu hỏi, đáp án ĐÚNG, sai, sai]
+const QS=[
+["Yesterday, I ___ in the sea.","swam","swim","swimming"],
+["Last Sunday, we ___ to the beach.","went","go","goes"],
+["She ___ many photos yesterday.","took","takes","take"],
+["They ___ sandcastles last summer.","built","build","builds"],
+["I ___ seashells two days ago.","collected","collect","collects"],
+["We ___ on the beach last night.","walked","walk","walking"],
+["He ___ a boat trip last week.","took","take","takes"],
+["My sister ___ in the sea last Saturday.","swam","swims","swim"],
+["Where did your family go last Sunday?","We went to the beach.","We go to the beach.","We are going to the beach."],
+["Did you swim in the sea yesterday?","Yes, I did.","Yes, I do.","Yes, I am."],
+["Did you take photos last weekend?","No, I didn't.","No, I don't.","No, I'm not."],
+["Did you ___ sandcastles yesterday?","build","built","building"],
+["Did she ___ seashells last Friday?","collect","collected","collects"],
+["Where ___ you go last summer?","did","do","are"],
+["Ben ___ on the beach an hour ago.","walked","walks","walk"],
+["Did you walk on the beach last night? Yes, I did. I ___ with my dad.","walked","walk","walking"],
+["Last month, my family ___ a boat trip.","took","takes","taking"],
+["Lucy ___ a big sandcastle yesterday.","built","builds","building"],
+["Tom didn't ___ in the sea yesterday.","swim","swam","swimming"],
+["I didn't ___ photos last Sunday.","take","took","taking"]];
+const N=64,$=id=>document.getElementById(id);
+let me,him,mine,opp=null,client,topic,deck=[],busy=false,online=false;
+const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
+const LENS=[4,3,2,2];
+let vert=false;
+function nextLen(f){const r=[...LENS];f.forEach(x=>r.splice(r.indexOf(x.length),1));return r[0]}
+// các ô của một thuyền; null nếu ra ngoài biển hoặc đè thuyền khác
+function cellsAt(i,len,v,f){
+  if((v?(i>>3):(i%8))+len>8)return null;
+  const c=[...Array(len)].map((_,k)=>i+k*(v?8:1));
+  return c.some(x=>f.flat().includes(x))?null:c;
+}
+function place(){
+  const f=[];
+  while(f.length<4){const c=cellsAt(Math.random()*N|0,nextLen(f),Math.random()<.5,f);if(c)f.push(c)}
+  return f;
+}
+function setFleet(f){mine.fleet=f;mine.ships=f.flat();draw()}
+let tap=null;
+// chạm 2 lần nhanh thì xoay, chạm 1 lần thì gỡ
+function tapShip(ship){
+  const twice=tap&&tap.ship===ship;
+  if(tap)clearTimeout(tap.timer);
+  tap=null;
+  if(twice)return rotate(ship);
+  tap={ship,timer:setTimeout(()=>{tap=null;if(!mine.ready)setFleet(mine.fleet.filter(x=>x!==ship))},350)};
+}
+function rotate(ship){
+  const others=mine.fleet.filter(x=>x!==ship),v=ship[1]-ship[0]!==8;
+  // xoay quanh ô đầu, nếu vướng thì dịch thuyền cho vừa
+  for(let k=0;k<ship.length;k++){
+    const start=ship[0]-k*(v?8:1);
+    if(start<0||(!v&&k>ship[0]%8))break;
+    const c=cellsAt(start,ship.length,v,others);
+    if(c)return setFleet(mine.fleet.map(x=>x===ship?c:x));
+  }
+  $("status").textContent="Không đủ chỗ để xoay thuyền này.";
+}
+function art(ship,i){
+  const n=ship.indexOf(i),v=ship[1]-ship[0]===8;
+  const [hull,top]=n===0?["M101 20H32Q6 24 6 50T32 80H101Z",'<rect x="38" y="33" width="45" height="34" rx="6" fill="#f8fafc"/><circle cx="60" cy="50" r="9" fill="#ef4444"/>']
+   :n===ship.length-1?["M-1 20H38Q80 24 98 50Q80 76 38 80H-1Z",'<path d="M36 50H76" stroke="#1e293b" stroke-width="9"/><circle cx="34" cy="50" r="16" fill="#334155"/>']
+   :["M-1 20H101V80H-1Z",'<rect x="16" y="32" width="68" height="36" rx="8" fill="#f8fafc"/><circle cx="36" cy="50" r="8" fill="#38bdf8"/><circle cx="64" cy="50" r="8" fill="#38bdf8"/>'];
+  return `<svg viewBox="0 0 100 100"><g transform="rotate(${v?90:0} 50 50)"><path d="${hull}" fill="#94a3b8" stroke="#334155" stroke-width="6"/>${top}</g></svg>`;
+}
+const fresh=round=>({round,fleet:[],ships:[],ready:false,shots:[],t:Date.now()});
+function send(){mine.t=Date.now();client.publish(topic+me,JSON.stringify(mine),{qos:1,retain:true});draw()}
+// lượt kết thúc khi bắn trượt hoặc trả lời sai (-1)
+const ends=(s,ships)=>s.filter(x=>x<0||!ships.includes(x)).length;
+const won=(s,ships)=>ships.every(x=>s.includes(x));
+function state(){
+  if(!online)return["Đang kết nối..."];
+  if(!mine.ready){const len=nextLen(mine.fleet);return[len?`Chạm vào biển để đặt thuyền ${len} ô. Chạm thuyền: 1 lần để gỡ, 2 lần để xoay.`:"Xong! Chạm 2 lần để xoay, hoặc bấm Sẵn sàng."]}
+  if(!opp||!opp.ready||opp.round!==mine.round)return["⏳ Đang chờ bạn kia..."];
+  if(won(mine.shots,opp.ships))return["🏆 Em thắng rồi! You won!"];
+  if(won(opp.shots,mine.ships))return["Bạn kia thắng. Try again!"];
+  const a=ends(mine.shots,opp.ships),b=ends(opp.shots,mine.ships);
+  const turn=me===1?a===b:a<b;
+  return[turn?"🎯 Đến lượt em! Chọn một ô.":"👀 Lượt của bạn kia...",turn];
+}
+function draw(){
+  const[text,turn]=state();
+  $("status").textContent=(me===1?"🔴 ":"🔵 ")+text;
+  for(const id of["turn","shuffle","clear","ready"])$(id).hidden=mine.ready;
+  $("ready").disabled=mine.fleet.length<4;
+  $("game").className=mine.ready?"":"setup";
+  [...$("enemy").children].forEach((b,i)=>{
+    const shot=mine.shots.includes(i),hit=shot&&opp&&opp.ships.includes(i);
+    b.className=shot?(hit?"hit":"miss"):"";
+    // thuyền địch bị chìm thì hiện hình
+    const sunk=hit&&opp.fleet.find(f=>f.includes(i)&&f.every(x=>mine.shots.includes(x)));
+    b.innerHTML=(sunk?art(sunk,i):"")+(shot?`<span>${hit?"💥":"•"}</span>`:"");
+    b.disabled=!turn||shot||busy;
+  });
+  [...$("mine").children].forEach((b,i)=>{
+    const ship=mine.fleet.find(f=>f.includes(i)),shot=opp&&opp.round===mine.round&&opp.shots.includes(i);
+    b.className=shot?(ship?"hit":"miss"):"";
+    b.innerHTML=(ship?art(ship,i):"")+(shot?`<span>${ship?"💥":"•"}</span>`:"");
+  });
+}
+function ask(cell){
+  if(busy)return;busy=true;
+  if(!deck.length)deck=shuffle([...QS]);
+  const[q,right,...wrong]=deck.pop(),round=mine.round;
+  $("q").textContent=q;$("opts").innerHTML="";$("quiz").hidden=false;
+  shuffle([right,...wrong]).forEach(o=>{
+    const b=document.createElement("button");b.textContent=o;
+    b.onclick=()=>{
+      [...$("opts").children].forEach(x=>{x.disabled=true;if(x.textContent===right)x.className="ok"});
+      if(o!==right)b.className="no";
+      setTimeout(()=>{$("quiz").hidden=true;busy=false;
+        if(mine.round===round){mine.shots.push(o===right?cell:-1);send()}},o===right?900:2500);
+    };
+    $("opts").append(b);
+  });
+}
+for(const id of["enemy","mine"])for(let i=0;i<N;i++){
+  const b=document.createElement("button");
+  b.onclick=id==="enemy"?()=>ask(i):()=>{
+    if(mine.ready)return;
+    const f=mine.fleet;
+    const ship=f.find(x=>x.includes(i));
+    if(ship)return tapShip(ship);
+    const len=nextLen(f);if(!len)return;
+    const c=cellsAt(i,len,vert,f);
+    if(c)setFleet([...f,c]);else $("status").textContent="Chỗ này không đủ. Chọn ô khác hoặc đổi hướng nhé.";
+  };
+  $(id).append(b);
+}
+const params=new URLSearchParams(location.search);
+$("room").value=params.get("phong")||"";
+document.querySelectorAll("[data-t]").forEach(btn=>btn.onclick=()=>{
+  const room=$("room").value.trim().toLowerCase().replace(/[^a-z0-9]/g,"");
+  if(!room){$("room").focus();return}
+  if(!window.mqtt){alert("Không tải được thư viện. Kiểm tra mạng rồi tải lại trang.");return}
+  me=+btn.dataset.t;him=3-me;topic="seabattle-past-v2/"+room+"/";
+  mine=fresh(1);$("lobby").hidden=true;$("game").hidden=false;draw();
+  client=mqtt.connect("wss://broker.emqx.io:8084/mqtt");
+  let restored=false;
+  client.on("connect",()=>{client.subscribe(topic+"+",{qos:1},()=>{
+    // chờ 1,5 giây để nhận ván đang chơi dở (nếu có)
+    setTimeout(()=>{restored=true;online=true;send()},1500);
+  })});
+  client.on("close",()=>{online=false;draw()});
+  client.on("message",(t,msg)=>{
+    let s;try{s=JSON.parse(msg)}catch(e){return}
+    if(Date.now()-s.t>2*3600e3)return; // bỏ ván cũ quá 2 giờ
+    const slot=+t.slice(topic.length);
+    if(slot===me){if(!restored){mine=s;draw()}return}
+    opp=s;
+    if(s.round>mine.round){mine=fresh(s.round);if(restored)send()}
+    draw();
+  });
+});
+$("turn").onclick=()=>{vert=!vert;$("turn").textContent=vert?"↕️ Đang đặt dọc":"↔️ Đang đặt ngang"};
+$("shuffle").onclick=()=>setFleet(place());
+$("clear").onclick=()=>setFleet([]);
+$("ready").onclick=()=>{if(online&&mine.fleet.length===4){mine.ready=true;send()}};
+$("again").onclick=()=>{if(online){mine=fresh(Math.max(mine.round,opp?opp.round:0)+1);send()}};
+</script></body></html>
